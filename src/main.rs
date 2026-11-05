@@ -17,7 +17,7 @@ use isideload::{
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{certificates::DevelopmentCertificate, developer_session::DeveloperSession},
     sideload::{builder::MaxCertsBehavior, SideloaderBuilder, TeamSelection},
-    util::keyring_storage::KeyringStorage,
+    util::{keyring_storage::KeyringStorage, storage::SideloadingStorage},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -37,6 +37,16 @@ struct Request {
 
 fn default_service() -> String {
     "Kovion".to_string()
+}
+
+/// Where isideload's default storage keeps the anisette (Apple device registration) state.
+/// `RemoteV3AnisetteProvider::default()` stores it under the `isideload` keyring service.
+const ANISETTE_STATE_KEY: &str = "anisette_state";
+
+/// The anisette server rejects a saved registration it no longer knows with ADI error -45061
+/// ("not provisioned for this server ... reprovision required").
+fn is_stale_anisette(err: &str) -> bool {
+    err.contains("-45061") || err.contains("reprovision required") || err.contains("not provisioned")
 }
 
 fn emit(v: serde_json::Value) {
@@ -123,13 +133,27 @@ async fn main() {
         }
     };
 
-    let account = AppleAccount::builder(&req.apple_id)
-        .anisette_provider(RemoteV3AnisetteProvider::default().unwrap().set_serial_number("0".to_string()))
-        .login(&req.password, two_factor_callback)
-        .await;
+    let login = |cb| {
+        AppleAccount::builder(&req.apple_id)
+            .anisette_provider(RemoteV3AnisetteProvider::default().unwrap().set_serial_number("0".to_string()))
+            .login(&req.password, cb)
+    };
 
-    let mut account = match account {
+    let mut account = match login(two_factor_callback.clone()).await {
         Ok(a) => a,
+        // The anisette server forgot this PC's saved registration (it was reset, or the saved
+        // state came from a different server). Throw the saved state away so isideload
+        // registers the PC again from scratch, then try once more.
+        Err(e) if is_stale_anisette(&format!("{e}")) => {
+            status("Refreshing Apple sign-in data");
+            if let Err(e) = KeyringStorage::default().delete(ANISETTE_STATE_KEY) {
+                fail(format!("Couldn't clear old Apple sign-in data: {e}"));
+            }
+            match login(two_factor_callback).await {
+                Ok(a) => a,
+                Err(e) => fail(format!("Apple sign-in failed: {e}")),
+            }
+        }
         Err(e) => fail(format!("Apple sign-in failed: {e}")),
     };
 
