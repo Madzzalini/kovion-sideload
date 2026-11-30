@@ -13,10 +13,14 @@ use std::{io::Write, path::PathBuf};
 
 use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdConnection};
 use isideload::{
-    anisette::remote_v3::RemoteV3AnisetteProvider,
+    anisette::{remote_v3::RemoteV3AnisetteProvider, AnisetteClientInfo},
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{certificates::DevelopmentCertificate, developer_session::DeveloperSession},
-    sideload::{builder::MaxCertsBehavior, SideloaderBuilder, TeamSelection},
+    sideload::{
+        builder::{ExtensionsBehavior, MaxCertsBehavior},
+        bundle::Bundle,
+        SideloaderBuilder, TeamSelection,
+    },
     util::{keyring_storage::KeyringStorage, storage::SideloadingStorage},
 };
 use serde::Deserialize;
@@ -33,7 +37,16 @@ struct Request {
     /// Keyring service name, scoped so this never touches another tool's saved data.
     #[serde(default = "default_service")]
     service: String,
+    /// Which Mac this PC introduces itself to Apple as. Empty = whatever the anisette server
+    /// suggests (an old macOS 10.12 Mac). "modern" = a current macOS 14 Mac, for Apple IDs that
+    /// Apple refuses to sign in on old systems (503 / 403 / no code ever arrives).
+    #[serde(default)]
+    identity: String,
 }
+
+/// A current Mac, written the way Apple's servers accept it ("Mac OS X", not "macOS").
+const MODERN_CLIENT_INFO: &str = "<MacBookPro18,3> <Mac OS X;14.6;23G80> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+const MODERN_USER_AGENT: &str = "akd/1.0 CFNetwork/1498.700.2 Darwin/23.6.0";
 
 fn default_service() -> String {
     "Kovion".to_string()
@@ -68,6 +81,9 @@ fn fail(msg: impl Into<String>) -> ! {
 /// pointer satisfies the bound without ever being called.
 type MaxCertsCb =
     fn(Vec<DevelopmentCertificate>) -> std::future::Ready<Result<Option<Vec<String>>, rootcause::Report>>;
+
+/// Same idea for app extensions: the default behaviour is used, so this is never called.
+type ExtensionsCb = fn(&[Bundle]) -> std::future::Ready<Result<ExtensionsBehavior, rootcause::Report>>;
 
 #[tokio::main]
 async fn main() {
@@ -133,9 +149,17 @@ async fn main() {
         }
     };
 
+    let modern = req.identity == "modern";
     let login = |cb| {
+        let anisette = RemoteV3AnisetteProvider::default()
+            .unwrap()
+            .set_serial_number("0".to_string())
+            .set_client_info_override(modern.then(|| AnisetteClientInfo {
+                client_info: MODERN_CLIENT_INFO.to_string(),
+                user_agent: MODERN_USER_AGENT.to_string(),
+            }));
         AppleAccount::builder(&req.apple_id)
-            .anisette_provider(RemoteV3AnisetteProvider::default().unwrap().set_serial_number("0".to_string()))
+            .anisette_provider(anisette)
             .login(&req.password, cb)
     };
 
@@ -163,14 +187,14 @@ async fn main() {
         Err(e) => fail(format!("Couldn't start a developer session: {e}")),
     };
 
-    let mut sideloader = SideloaderBuilder::<MaxCertsCb>::new(dev_session, req.apple_id.clone())
+    let mut sideloader = SideloaderBuilder::<MaxCertsCb, ExtensionsCb>::new(dev_session, req.apple_id.clone())
         .team_selection(TeamSelection::First)
         .max_certs_behavior(MaxCertsBehavior::Revoke)
         .storage(Box::new(KeyringStorage::new(req.service.clone())))
         .machine_name("Kovion iTools".to_string())
         .build();
 
-    status("Signing and installing Kovion");
+    status("Signing and installing the app");
     let app_path = PathBuf::from(&req.ipa_path);
     let progress = |fraction: f32| async move {
         emit(json!({"event": "progress", "fraction": fraction}));
