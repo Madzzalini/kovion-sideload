@@ -10,7 +10,7 @@ name = "kovion-sideload"
 path = "src/main.rs"
 
 [dependencies]
-isideload = { version = "0.4.4", features = ["keyring-storage"] }
+isideload = { version = "0.5.2", features = ["keyring-storage"] }
 idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
